@@ -49,6 +49,8 @@ from utils.constants import (
     STATE_ERROR,
     STATE_IN_PROGRESS,
     TARGET_DF_DUPLICATE_BLOCKED,
+    TARGET_DF_FAILED,
+    TARGET_DF_PENDING,
     SUB_TYPE_EVENT_BASED,
     SUB_TYPE_SCHEDULED,
     TRIGGERABLE_STATES,
@@ -89,7 +91,11 @@ from utils.seed_builtins import seed_builtins
 from utils.sink_registry import SinkRegistry
 
 from .registry import ManagerPluginRegistry
-from worker.sink_recon import _remove_orphan_target, _remove_remote_target_strict
+from worker.sink_recon import (
+    _remove_orphan_target,
+    _remove_remote_target_strict,
+    reset_terminal_target_datafiles,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +381,18 @@ def _serialise_target_subscription(s, db) -> Dict[str, Any]:
         )
     except Exception:
         blocked = 0
+    try:
+        pending = db.count_target_datafiles_by_state(
+            s.target_id, s.subscription_id, TARGET_DF_PENDING,
+        )
+    except Exception:
+        pending = 0
+    try:
+        failed = db.count_target_datafiles_by_state(
+            s.target_id, s.subscription_id, TARGET_DF_FAILED,
+        )
+    except Exception:
+        failed = 0
     return {
         "subscription_id": s.subscription_id,
         "subscription_name": sub_row.name if sub_row else "",
@@ -383,6 +401,8 @@ def _serialise_target_subscription(s, db) -> Dict[str, Any]:
         "last_updated": s.last_updated.isoformat() if s.last_updated else None,
         "last_message": s.last_message,
         "blocked_count": blocked,
+        "pending_count": pending,
+        "failed_count": failed,
     }
 
 
@@ -1329,6 +1349,12 @@ def api_target_detail(target_id: str):
             "blocked_count": db.count_target_datafiles_by_state(
                 target_id, s.subscription_id, TARGET_DF_DUPLICATE_BLOCKED,
             ),
+            "pending_count": db.count_target_datafiles_by_state(
+                target_id, s.subscription_id, TARGET_DF_PENDING,
+            ),
+            "failed_count": db.count_target_datafiles_by_state(
+                target_id, s.subscription_id, TARGET_DF_FAILED,
+            ),
         })
     data = _serialise_target(t, subs, db)
     data["subscriptions"] = enriched
@@ -1497,8 +1523,9 @@ def api_trigger_target_update(target_id: str):
     """Run a full downstream recon/heal for every linked subscription.
 
     Update is also the explicit recovery action: it clears duplicate-blocked
-    outcomes (so those documents are retried) and moves ERROR links back to
-    ENABLED. DISABLED links are deliberately left alone.
+    outcomes (so those documents are retried), deletes FAILED uploads (and
+    stale PENDING uploads) so they are uploaded again, and moves ERROR links
+    back to ENABLED. DISABLED links are deliberately left alone.
     """
     db: DatabaseManager = STATE["db"]
     queue: QueueManager = STATE["queue"]
@@ -1507,6 +1534,9 @@ def api_trigger_target_update(target_id: str):
         raise HTTPException(status_code=404, detail="Target not found")
     cleared = db.clear_duplicate_blocks(target_id)
     retried = db.retry_error_links(target_id)
+    reset = reset_terminal_target_datafiles(
+        target_id, db, STATE.get("sink_registry"), LOG,
+    )
     subs = db.list_target_subscriptions(target_id)
     sub_ids = list({s.subscription_id for s in subs})
     for sid in sub_ids:
@@ -1515,6 +1545,8 @@ def api_trigger_target_update(target_id: str):
         "enqueued": len(sub_ids),
         "cleared_duplicate_blocks": cleared,
         "retried_error_links": retried,
+        "reset_failed": reset["failed"],
+        "reset_stale_pending": reset["stale_pending"],
     }
 
 

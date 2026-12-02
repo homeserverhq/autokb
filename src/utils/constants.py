@@ -91,6 +91,16 @@ ALL_STATES = (
 # ---------------------------------------------------------------------------
 TARGET_DF_SYNCED = "SYNCED"
 TARGET_DF_DUPLICATE_BLOCKED = "DUPLICATE_BLOCKED"
+# Uploaded but not yet confirmed by the remote (sinks with deferred
+# confirmation, e.g. OpenWebUI background processing).
+TARGET_DF_PENDING = "PENDING"
+# Remote processing reported a failure (or never finished). Terminal until the
+# operator triggers an explicit target Update.
+TARGET_DF_FAILED = "FAILED"
+
+# A PENDING row older than this is treated as lost (e.g. the remote restarted
+# and dropped its in-process background task) and is moved to FAILED.
+TARGET_DF_PENDING_STALE_SECONDS = 2 * 60 * 60
 
 # States a subscription may be in to be *enqueued* (cleanup allowed for DELETED).
 ENQUEUEABLE_STATES = (STATE_ENABLED, STATE_ENQUEUED, STATE_IN_PROGRESS, STATE_DELETED)

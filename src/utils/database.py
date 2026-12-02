@@ -1055,17 +1055,21 @@ class DatabaseManager:
                 )
             return q.count()
 
-    def list_blocked_datafiles(self, target_id: str, sub_id: Optional[str] = None) -> List[TargetDatafile]:
+    def list_target_datafiles_by_state(self, target_id: str, sub_id: Optional[str] = None,
+                                       state: str = TARGET_DF_DUPLICATE_BLOCKED) -> List[TargetDatafile]:
         with self.get_session() as s:
             q = s.query(TargetDatafile).filter(
                 TargetDatafile.target_id == target_id,
-                TargetDatafile.state == TARGET_DF_DUPLICATE_BLOCKED,
+                TargetDatafile.state == state,
             )
             if sub_id is not None:
                 q = q.join(AKBDatafile, AKBDatafile.id == TargetDatafile.datafile_id).filter(
                     AKBDatafile.subscription_id == sub_id
                 )
             return q.all()
+
+    def list_blocked_datafiles(self, target_id: str, sub_id: Optional[str] = None) -> List[TargetDatafile]:
+        return self.list_target_datafiles_by_state(target_id, sub_id, TARGET_DF_DUPLICATE_BLOCKED)
 
     def clear_duplicate_blocks(self, target_id: str, sub_id: Optional[str] = None) -> int:
         """Clear DUPLICATE_BLOCKED outcomes so the next recon retries them.

@@ -16,6 +16,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -41,6 +44,9 @@ jobs:
             type=match,pattern=^v(\d+),group=1,prefix=v,priority=810
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Generate builtin manifest
+        run: python3 scripts/generate_builtin_manifest.py
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v7

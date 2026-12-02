@@ -1,4 +1,4 @@
-"""OpenWebUI duplicate-content regression tests.
+"""OpenWebUI sink regression tests (deferred confirmation + duplicates).
 
 Runnable directly:
     python /src/testing/unit_tests/test_openwebui_duplicate.py
@@ -39,6 +39,7 @@ except ImportError:
     requests_stub.delete = lambda *args, **kwargs: None
     sys.modules["requests"] = requests_stub
 
+import builtin_sinks.openWebUISink as owui_module
 from builtin_sinks.openWebUISink import OpenWebUISink
 from utils.misc_utils import SinkDuplicateContent
 
@@ -66,6 +67,16 @@ class _Target:
     schedule_end = None
 
 
+class _Resp:
+    def __init__(self, status_code=200, payload=None, text=""):
+        self.status_code = status_code
+        self._payload = payload or {}
+        self.text = text
+
+    def json(self):
+        return self._payload
+
+
 def _sink(db=None, refs=0):
     sink = OpenWebUISink(_Target(), db or _FakeDB(refs))
     sink._log = types.SimpleNamespace(
@@ -88,16 +99,85 @@ def test_find_owner_matches_hash():
     assert content_hash == "hash-1"
 
 
-def test_orphan_duplicate_is_typed_and_not_deleted():
+def test_add_uploads_with_knowledge_id():
     sink = _sink()
-    sink._upload_file = lambda path: "new-file"
-    sink._link_to_kb = lambda kb, fid: (_ for _ in ()).throw(
-        RuntimeError("openWebUI link file to KB failed: HTTP 400: Duplicate content detected")
+    calls = []
+
+    def _upload(path, knowledge_id=None):
+        calls.append((path, knowledge_id))
+        return "new-file"
+
+    sink._upload_file = _upload
+    assert sink.add_datafile("/tmp/doc.md") == "new-file"
+    assert calls == [("/tmp/doc.md", "kb-1")]
+
+
+def test_poll_completed():
+    sink = _sink()
+    original = owui_module.requests
+    owui_module.requests = types.SimpleNamespace(
+        get=lambda *a, **k: _Resp(payload={"data": {"status": "completed"}})
     )
-    sink._find_duplicate_owner = lambda fid: (None, "orphan-hash")
-    sink._delete_file = lambda fid: (_ for _ in ()).throw(AssertionError("must not delete"))
     try:
-        sink.add_datafile("/tmp/doc.md")
+        assert sink.poll_datafile("file-1") == ("completed", None)
+    finally:
+        owui_module.requests = original
+
+
+def test_poll_failed_carries_error():
+    sink = _sink()
+    original = owui_module.requests
+    owui_module.requests = types.SimpleNamespace(
+        get=lambda *a, **k: _Resp(payload={
+            "data": {
+                "status": "failed",
+                "error": "Duplicate content detected. Please provide unique content to proceed.",
+            }
+        })
+    )
+    try:
+        state, error = sink.poll_datafile("file-1")
+        assert state == "failed"
+        assert "Duplicate content detected" in error
+    finally:
+        owui_module.requests = original
+
+
+def test_poll_pending():
+    sink = _sink()
+    original = owui_module.requests
+    owui_module.requests = types.SimpleNamespace(
+        get=lambda *a, **k: _Resp(payload={"data": {"status": "processing"}})
+    )
+    try:
+        assert sink.poll_datafile("file-1") == ("pending", None)
+    finally:
+        owui_module.requests = original
+
+
+def test_poll_missing_on_404():
+    sink = _sink()
+    original = owui_module.requests
+    owui_module.requests = types.SimpleNamespace(
+        get=lambda *a, **k: _Resp(status_code=404)
+    )
+    try:
+        assert sink.poll_datafile("file-1") == ("missing", None)
+    finally:
+        owui_module.requests = original
+
+
+def test_recover_duplicate_returns_owner():
+    sink = _sink()
+    sink._find_duplicate_owner = lambda fid: ("owner-file", "hash-1")
+    assert sink.recover_duplicate("/tmp/doc.md", "new-file") == "owner-file"
+
+
+def test_recover_duplicate_raises_when_orphan():
+    sink = _sink()
+    sink._find_duplicate_owner = lambda fid: (None, "orphan-hash")
+    try:
+        sink.recover_duplicate("/tmp/doc.md", "new-file")
     except SinkDuplicateContent as exc:
         assert exc.reason == "orphan_vectors"
         assert exc.content_hash == "orphan-hash"
@@ -105,67 +185,16 @@ def test_orphan_duplicate_is_typed_and_not_deleted():
     raise AssertionError("expected SinkDuplicateContent")
 
 
-def test_duplicate_owner_is_reused_without_delete():
-    sink = _sink()
-    sink._upload_file = lambda path: "new-file"
-    sink._link_to_kb = lambda kb, fid: (_ for _ in ()).throw(
-        RuntimeError("openWebUI link file to KB failed: HTTP 400: Duplicate content detected")
-    )
-    sink._find_duplicate_owner = lambda fid: ("owner-file", "hash-1")
-    sink._delete_file = lambda fid: (_ for _ in ()).throw(AssertionError("must not delete"))
-    assert sink.add_datafile("/tmp/doc.md") == "owner-file"
-
-
-def test_same_hash_update_does_not_delete_old_version():
-    sink = _sink(refs=0)
-    sink._upload_file = lambda path: "new-file"
-    sink._link_to_kb = lambda kb, fid: None
-    deleted = []
-    sink._delete_file = lambda fid: deleted.append(fid)
-    result = sink.update_datafile(
-        "old-file", "/tmp/doc.md",
-        previous_hash="same-hash", new_hash="same-hash", datafile_id="df-1",
-    )
-    assert result == "new-file"
-    assert deleted == [], "same-hash update must not delete the old remote file"
-
-
-def test_changed_hash_update_deletes_old_version():
-    sink = _sink(refs=0)
-    sink._upload_file = lambda path: "new-file"
-    sink._link_to_kb = lambda kb, fid: None
-    deleted = []
-    sink._delete_file = lambda fid: deleted.append(fid)
-    result = sink.update_datafile(
-        "old-file", "/tmp/doc.md",
-        previous_hash="old-hash", new_hash="new-hash", datafile_id="df-1",
-    )
-    assert result == "new-file"
-    assert deleted == ["old-file"]
-
-
-def test_shared_remote_id_update_does_not_delete_old_version():
-    sink = _sink(refs=2)
-    sink._upload_file = lambda path: "new-file"
-    sink._link_to_kb = lambda kb, fid: None
-    deleted = []
-    sink._delete_file = lambda fid: deleted.append(fid)
-    result = sink.update_datafile(
-        "old-file", "/tmp/doc.md",
-        previous_hash="old-hash", new_hash="new-hash", datafile_id="df-1",
-    )
-    assert result == "new-file"
-    assert deleted == [], "shared remote id must not be deleted"
-
-
 def main():
     for fn in (
         test_find_owner_matches_hash,
-        test_orphan_duplicate_is_typed_and_not_deleted,
-        test_duplicate_owner_is_reused_without_delete,
-        test_same_hash_update_does_not_delete_old_version,
-        test_changed_hash_update_deletes_old_version,
-        test_shared_remote_id_update_does_not_delete_old_version,
+        test_add_uploads_with_knowledge_id,
+        test_poll_completed,
+        test_poll_failed_carries_error,
+        test_poll_pending,
+        test_poll_missing_on_404,
+        test_recover_duplicate_returns_owner,
+        test_recover_duplicate_raises_when_orphan,
     ):
         fn()
         print(f"  ok: {fn.__name__}")

@@ -16,6 +16,7 @@ SCRIPTS = [
     "test_empty_source_reconcile.py",
     "test_paperless_filename.py",
     "test_openwebui_duplicate.py",
+    "test_seed_builtins.py",
 ]
 
 

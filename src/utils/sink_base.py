@@ -12,7 +12,12 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Any, Dict, Optional
 
-from utils.constants import TARGET_DF_DUPLICATE_BLOCKED, TARGET_DF_SYNCED
+from utils.constants import (
+    TARGET_DF_DUPLICATE_BLOCKED,
+    TARGET_DF_FAILED,
+    TARGET_DF_PENDING,
+    TARGET_DF_SYNCED,
+)
 from utils.misc_utils import (
     SinkCancelledError,
     SinkDuplicateContent,
@@ -76,6 +81,12 @@ class BaseSink(ABC):
     # file repo). For such sinks, base_remove_datafile must not delete the
     # underlying remote file while another target still references it.
     shared_file_store: bool = False
+
+    # Set True when the remote confirms an upload asynchronously (the upload
+    # returns an id long before extraction/linking finishes). Such sinks record
+    # new files as PENDING and the recon engine confirms them on a later pass
+    # via ``poll_datafile`` — it never blocks waiting for the remote.
+    deferred_confirmation: bool = False
 
     def __init__(self, target_row: Any, db: Any):
         """*target_row* is an ORM row with attributes:
@@ -259,6 +270,36 @@ class BaseSink(ABC):
         """
         return None
 
+    # ---- optional async-confirmation hooks (deferred_confirmation sinks) ----
+
+    def poll_datafile(self, remote_datafile_id: str):
+        """Return ``(state, error)`` for an asynchronously processed upload.
+
+        ``state`` is one of ``"pending"``, ``"completed"``, ``"failed"`` or
+        ``"missing"`` (the remote no longer has the file). ``error`` carries the
+        remote error text for ``"failed"``. Returns ``(None, None)`` when the
+        sink does not support deferred confirmation.
+        """
+        return None, None
+
+    def recover_duplicate(self, path: str, remote_datafile_id: str) -> Optional[str]:
+        """Return an existing linked remote id that owns the same content.
+
+        Called when a deferred upload failed with a duplicate-content error.
+        Raises :class:`SinkDuplicateContent` when no linked owner exists, so the
+        row can be blocked with the usual semantics.
+        """
+        return None
+
+    def remote_datafile_exists(self, remote_datafile_id: str) -> Optional[bool]:
+        """Whether *remote_datafile_id* is linked in the remote target.
+
+        ``None`` when the sink cannot answer (e.g. it cannot enumerate the
+        target). Used to resolve a PENDING row that is still "processing" on
+        the remote but already linked (crash after link, before status write).
+        """
+        return None
+
     # ---- concrete wrapper methods (DB bookkeeping + abstract calls) ----
 
     def base_add_datafile(self, sub_id: str, path: str, known_hash: Optional[str] = None) -> None:
@@ -274,10 +315,14 @@ class BaseSink(ABC):
         # get-or-create akb_datafile
         df = self.db.get_or_create_datafile(sub_id, path, size, mtime, datafile_hash)
 
-        # check if already tracked for this target. A blocked/failed row is
-        # not a successful add: it must remain retryable.
+        # check if already tracked for this target. A blocked row is not a
+        # successful add: it must remain retryable. A PENDING row is already in
+        # flight and a FAILED row is terminal (cleared by an explicit target
+        # Update), so neither is re-uploaded here.
         existing = self.db.get_target_datafile(self.target_id, df.id)
-        if existing and existing.state == TARGET_DF_SYNCED:
+        if existing and existing.state in (
+            TARGET_DF_SYNCED, TARGET_DF_PENDING, TARGET_DF_FAILED,
+        ):
             return  # already added
 
         try:
@@ -294,7 +339,7 @@ class BaseSink(ABC):
 
         self.db.upsert_target_datafile(
             self.target_id, df.id, remote_id, datafile_hash,
-            state=TARGET_DF_SYNCED,
+            state=TARGET_DF_PENDING if self.deferred_confirmation else TARGET_DF_SYNCED,
         )
 
     def base_update_datafile(self, datafile_id: str, new_hash: str) -> None:
@@ -304,6 +349,21 @@ class BaseSink(ABC):
             return
         df = self.db.get_datafile(datafile_id)
         if not df:
+            return
+        if self.deferred_confirmation:
+            try:
+                self._base_replace_datafile(t_df, df, new_hash)
+            except SinkDuplicateContent as exc:
+                # The replace deleted the old row before uploading, so record
+                # the block on a fresh row to keep the retry semantics.
+                self.db.upsert_target_datafile(
+                    self.target_id, datafile_id,
+                    remote_id=exc.remote_datafile_id,
+                    datafile_hash=new_hash,
+                    state=TARGET_DF_DUPLICATE_BLOCKED,
+                    last_error=str(exc),
+                )
+                raise
             return
         try:
             new_remote_id = self.update_datafile(
@@ -322,6 +382,37 @@ class BaseSink(ABC):
         self.db.update_target_datafile_hash(self.target_id, datafile_id, new_hash)
         self.db.update_target_datafile_state(
             self.target_id, datafile_id, TARGET_DF_SYNCED, last_error=None,
+        )
+
+    def _base_replace_datafile(self, t_df, df, new_hash: str) -> None:
+        """Replace a file on a deferred-confirmation sink.
+
+        The remote links a new upload itself (it was given the target/collection
+        at upload time), so the old version must be removed *before* the new one
+        is uploaded — the remote's duplicate-content check would otherwise see
+        the old copy. Safe because the local file is the source of truth: if the
+        upload fails, the row is gone and the next recon pass re-adds it.
+        """
+        old_id = t_df.remote_datafile_id
+        shared = False
+        if old_id and getattr(self, "shared_file_store", False):
+            shared = bool(self.db.count_remote_datafile_references(
+                old_id,
+                excluding_target_id=self.target_id,
+                excluding_datafile_id=df.id,
+            ))
+        if old_id and not shared:
+            try:
+                self.remove_datafile(old_id)
+            except SinkCancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — best effort; re-upload still valid
+                pass
+        self.db.delete_target_datafile(self.target_id, df.id)
+        remote_id = self.add_datafile(df.path)
+        self.db.upsert_target_datafile(
+            self.target_id, df.id, remote_id, new_hash,
+            state=TARGET_DF_PENDING,
         )
 
     def base_remove_datafile(self, datafile_id: str) -> None:

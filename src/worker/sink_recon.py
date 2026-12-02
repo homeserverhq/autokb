@@ -20,6 +20,9 @@ from utils.constants import (
     STATE_ERROR,
     STATE_IN_PROGRESS,
     TARGET_DF_DUPLICATE_BLOCKED,
+    TARGET_DF_FAILED,
+    TARGET_DF_PENDING,
+    TARGET_DF_PENDING_STALE_SECONDS,
     TARGET_DF_SYNCED,
 )
 from utils.database import DatabaseManager
@@ -166,6 +169,38 @@ def _send_duplicate_summary_email(sub_name: str, target_name: str, items: list) 
         pass
 
 
+def _send_failed_summary_email(sub_name: str, target_name: str, items: list) -> None:
+    """Send one aggregated upload-failure notification for a target/KB."""
+    from worker.execution_engine import _send_smtp_for_worker
+    lines = [
+        f"Subscription: {sub_name}",
+        f"Target/KB: {target_name}",
+        f"Failed documents: {len(items)}",
+        "",
+        "AutoKB uploaded the following document(s), but OpenWebUI reported that",
+        "processing failed. They will NOT be retried automatically:",
+        "",
+    ]
+    for item in items:
+        lines.append(f"- {item.get('path')}")
+        lines.append(f"  error: {(item.get('error') or 'unknown')[:500]}")
+        if item.get("remote_datafile_id"):
+            lines.append(f"  uploaded file id: {item.get('remote_datafile_id')}")
+    lines.extend([
+        "",
+        "The target link remains ENABLED; other documents continue to sync.",
+        "To recover: press Update on this target in AutoKB. That removes the",
+        "failed upload and uploads the document again.",
+    ])
+    try:
+        _send_smtp_for_worker(
+            subject=f"[AutoKB] Upload failed for {len(items)} file(s) in {target_name}",
+            body="\n".join(lines),
+        )
+    except Exception:
+        pass
+
+
 # Mtime matching helpers
 def _fs_mtime(path: str) -> float:
     return os.path.getmtime(path)
@@ -212,6 +247,42 @@ def _blocked_unchanged(ds_df, df, path: str) -> bool:
     if last_attempt.tzinfo is None:
         last_attempt = last_attempt.replace(tzinfo=timezone.utc)
     return df_mtime <= last_attempt
+
+
+_DUPLICATE_ERROR_MARKER = "Duplicate content detected"
+
+
+def _is_duplicate_error(error) -> bool:
+    """True when a remote error message is OpenWebUI's duplicate-content block."""
+    return bool(error) and _DUPLICATE_ERROR_MARKER in str(error)
+
+
+def _pending_is_stale(t_df, now: datetime) -> bool:
+    """True when a PENDING row has been unconfirmed for longer than the limit.
+
+    Protects against remote background tasks that are lost (e.g. the remote
+    process restarted) and would otherwise stay "processing" forever.
+    """
+    last = getattr(t_df, "last_attempt", None)
+    if last is None:
+        return False
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return (now - last).total_seconds() >= TARGET_DF_PENDING_STALE_SECONDS
+
+
+def _should_skip_row(ds_df, df, path: str) -> bool:
+    """True when Pass I must not upload/update this row in this pass.
+
+    * PENDING  — the remote is still processing; the pre-pass owns confirmation.
+    * FAILED   — terminal until an explicit target Update resets it.
+    * DUPLICATE_BLOCKED — skipped only while the local file is unchanged.
+    """
+    if ds_df is None:
+        return False
+    if ds_df.state in (TARGET_DF_PENDING, TARGET_DF_FAILED):
+        return True
+    return _blocked_unchanged(ds_df, df, path)
 
 
 def reconcile_subscription_targets(
@@ -275,6 +346,8 @@ def reconcile_subscription_targets(
     summaries = {}
     # {target_id: [duplicate outcome dicts]} — aggregated for one email per KB.
     blocked_by_target = {}
+    # {target_id: [failure outcome dicts]} — one email per KB per run.
+    failed_by_target = {}
 
     for ds_link in ds_links:
         ds_status = ds_link.status
@@ -333,9 +406,13 @@ def reconcile_subscription_targets(
             remove_count += pass1_count[2]
             if pass1_count[3]:
                 blocked_by_target.setdefault(target_id, []).extend(pass1_count[3])
+            if pass1_count[5]:
+                failed_by_target.setdefault(target_id, []).extend(pass1_count[5])
             prog += 1
             _hb(db, sub_id, queue, prog % 100)
-            summaries[target_id] = pass1_count[:3]
+            summaries[target_id] = (
+                pass1_count[0], pass1_count[1], pass1_count[2], pass1_count[4],
+            )
 
         except SinkCancelledError as exc:
             # The link/sub was removed or disabled mid-recon — this is NOT an
@@ -391,10 +468,14 @@ def reconcile_subscription_targets(
 
     healed_total = sum(healed_map.values())
     _finalize_link_statuses(
-        db, sub_id, summaries, healed_map, error_ds_names, blocked_by_target, log,
+        db, sub_id, summaries, healed_map, error_ds_names, blocked_by_target,
+        failed_by_target, log,
     )
     _send_duplicate_emails(
         sub_name, blocked_by_target, error_ds_names, sub_id, db, log,
+    )
+    _send_failed_emails(
+        sub_name, failed_by_target, error_ds_names, sub_id, db, log,
     )
 
     log.info(
@@ -403,11 +484,13 @@ def reconcile_subscription_targets(
         added=add_count, updated=update_count + healed_total, removed=remove_count,
         healed=healed_total, errors=len(error_ds_names),
         blocked=sum(len(v) for v in blocked_by_target.values()),
+        pending=sum(c[3] for c in summaries.values()),
+        failed=sum(len(v) for v in failed_by_target.values()),
     )
 
 
 def _finalize_link_statuses(db, sub_id, summaries, healed_map, error_ds_names,
-                            blocked_by_target, log) -> None:
+                            blocked_by_target, failed_by_target, log) -> None:
     """Write each processed link back to ENABLED with its final Reconciled message.
 
     Called only after the entire recon (including blocking batch upserts and any
@@ -421,12 +504,17 @@ def _finalize_link_statuses(db, sub_id, summaries, healed_map, error_ds_names,
     for tid, counts in summaries.items():
         if f"{tid}_{sub_id}" in error_ds_names:
             continue  # leave ERROR links untouched
-        add_n, upd_n, rem_n = counts
+        add_n, upd_n, rem_n, pend_n = counts
         upd_n += healed_map.get(tid, 0)
         msg = f"Reconciled: +{add_n} added, ~{upd_n} updated, -{rem_n} removed"
         blocked_n = len(blocked_by_target.get(tid, []))
         if blocked_n:
             msg += f", {blocked_n} blocked (duplicate content)"
+        if pend_n:
+            msg += f", {pend_n} awaiting remote confirmation"
+        failed_n = len(failed_by_target.get(tid, []))
+        if failed_n:
+            msg += f", {failed_n} failed (see notification email)"
         try:
             db.set_target_subscription_status(
                 tid, sub_id, STATE_ENABLED, message=msg,
@@ -462,6 +550,32 @@ def _send_duplicate_emails(sub_name, blocked_by_target, error_ds_names, sub_id,
         )
 
 
+def _send_failed_emails(sub_name, failed_by_target, error_ds_names, sub_id,
+                        db, log) -> None:
+    """Send at most one upload-failure summary per target/KB for this run."""
+    for tid, items in failed_by_target.items():
+        if not items:
+            continue
+        if f"{tid}_{sub_id}" in error_ds_names:
+            # The generic error email already covered this target in this run.
+            continue
+        try:
+            cur = db.get_target_subscription(tid, sub_id)
+        except Exception:
+            cur = None
+        if cur is None or cur.status in (STATE_DISABLED, STATE_DELETED):
+            # Operator paused/removed the link mid-pass; do not email.
+            continue
+        target = db.get_target(tid)
+        target_name = target.name if target else tid
+        _send_failed_summary_email(sub_name, target_name, items)
+        log.warning(
+            "sink_upload_failed",
+            target_id=tid, sub_id=sub_id,
+            failed=len(items), target_name=target_name,
+        )
+
+
 def _get_service(ds_row, db, sink_registry, log):
     """Get service name and instantiate the SINK service for a target."""
     svc_row = db.get_sink(ds_row.service_id)
@@ -484,6 +598,174 @@ def _get_service(ds_row, db, sink_registry, log):
     return svc
 
 
+def _resolve_pending(rows, target_id, sub_id, db, svc, log, failed, blocked) -> int:
+    """Confirm or fail rows whose remote upload is still in flight.
+
+    Runs before Pass I.a/I.b. Each PENDING row is advanced from the remote's
+    reported state:
+
+    * ``completed``            → SYNCED
+    * ``missing``              → row deleted (Pass I.b re-adds it this pass)
+    * ``failed`` + duplicate   → adopt the linked owner (SYNCED), discard upload
+    * ``failed`` (other)       → FAILED + one email (terminal until Update)
+    * ``pending``              → left PENDING, unless stale → FAILED
+    * stale but already linked → SYNCED (crash after link, before status write)
+
+    Returns the number of rows still awaiting confirmation.
+    """
+    still_pending = 0
+    now = datetime.now(timezone.utc)
+    for t_df in rows:
+        if t_df.state != TARGET_DF_PENDING:
+            continue
+        svc._check_cancel()
+        df = db.get_datafile(t_df.datafile_id)
+        if df is None:
+            continue
+        remote_id = t_df.remote_datafile_id
+        if not remote_id:
+            # Marked pending with nothing uploaded — forget it so Pass I re-adds.
+            db.delete_target_datafile(target_id, t_df.datafile_id)
+            continue
+
+        try:
+            remote_state, error = svc.poll_datafile(remote_id)
+        except SinkCancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — transient read failure
+            log.warning(
+                "sink_pending_poll_failed", target_id=target_id, sub_id=sub_id,
+                datafile_id=t_df.datafile_id, remote_id=remote_id, error=str(exc),
+            )
+            still_pending += 1
+            continue
+
+        if remote_state == "completed":
+            db.update_target_datafile_state(
+                target_id, t_df.datafile_id, TARGET_DF_SYNCED, last_error=None,
+            )
+            log.info(
+                "sink_pending_completed", target_id=target_id, sub_id=sub_id,
+                datafile_id=t_df.datafile_id, remote_id=remote_id,
+            )
+            continue
+
+        if remote_state == "missing":
+            # The remote dropped it; forget the row and let Pass I re-add now.
+            db.delete_target_datafile(target_id, t_df.datafile_id)
+            log.warning(
+                "sink_pending_missing", target_id=target_id, sub_id=sub_id,
+                datafile_id=t_df.datafile_id, remote_id=remote_id,
+            )
+            continue
+
+        if remote_state == "failed":
+            if _is_duplicate_error(error):
+                try:
+                    owner_id = svc.recover_duplicate(df.path, remote_id)
+                except SinkDuplicateContent as exc:
+                    db.upsert_target_datafile(
+                        target_id, t_df.datafile_id,
+                        remote_id=exc.remote_datafile_id,
+                        datafile_hash=t_df.hash,
+                        state=TARGET_DF_DUPLICATE_BLOCKED,
+                        last_error=str(exc),
+                    )
+                    blocked.append(_duplicate_outcome(exc, df.path, df))
+                    log.warning(
+                        "sink_duplicate_blocked", target_id=target_id,
+                        path=df.path, hash=exc.content_hash, reason=exc.reason,
+                    )
+                    continue
+                except SinkCancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — lookup is retryable
+                    log.warning(
+                        "sink_pending_duplicate_lookup_failed", target_id=target_id,
+                        datafile_id=t_df.datafile_id, error=str(exc),
+                    )
+                    still_pending += 1
+                    continue
+
+                if owner_id and owner_id != remote_id:
+                    db.upsert_target_datafile(
+                        target_id, t_df.datafile_id, owner_id, t_df.hash,
+                        state=TARGET_DF_SYNCED,
+                    )
+                    # The failed upload was never linked; drop it so the repo
+                    # does not keep a full-size rejected copy.
+                    try:
+                        svc.remove_datafile(remote_id)
+                    except SinkCancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 — best effort only
+                        pass
+                    log.info(
+                        "sink_duplicate_reused", target_id=target_id,
+                        datafile_id=t_df.datafile_id, file_id=remote_id,
+                        owner_id=owner_id,
+                    )
+                    continue
+
+            message = (error or "remote processing failed")[:500]
+            db.update_target_datafile_state(
+                target_id, t_df.datafile_id, TARGET_DF_FAILED, last_error=message,
+            )
+            failed.append({
+                "path": df.path,
+                "datafile_id": t_df.datafile_id,
+                "remote_datafile_id": remote_id,
+                "error": message,
+            })
+            log.error(
+                "sink_pending_failed", target_id=target_id, sub_id=sub_id,
+                datafile_id=t_df.datafile_id, remote_id=remote_id, error=message,
+            )
+            continue
+
+        # Still pending, or an unknown state: verify it is not a stale task.
+        if _pending_is_stale(t_df, now):
+            linked = None
+            try:
+                linked = svc.remote_datafile_exists(remote_id)
+            except SinkCancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — keep waiting next pass
+                log.warning(
+                    "sink_pending_link_check_failed", target_id=target_id,
+                    datafile_id=t_df.datafile_id, error=str(exc),
+                )
+                still_pending += 1
+                continue
+            if linked:
+                db.update_target_datafile_state(
+                    target_id, t_df.datafile_id, TARGET_DF_SYNCED, last_error=None,
+                )
+                log.info(
+                    "sink_pending_linked_late", target_id=target_id,
+                    datafile_id=t_df.datafile_id, remote_id=remote_id,
+                )
+                continue
+            message = "remote processing did not finish within the expected window"
+            db.update_target_datafile_state(
+                target_id, t_df.datafile_id, TARGET_DF_FAILED, last_error=message,
+            )
+            failed.append({
+                "path": df.path,
+                "datafile_id": t_df.datafile_id,
+                "remote_datafile_id": remote_id,
+                "error": message,
+            })
+            log.error(
+                "sink_pending_stale", target_id=target_id, sub_id=sub_id,
+                datafile_id=t_df.datafile_id, remote_id=remote_id,
+            )
+            continue
+
+        still_pending += 1
+    return still_pending
+
+
 def _reconcile_pass1(
     fs_files, ds_link, target_id, sub_id, db, svc, queue, log, state=None,
 ) -> tuple:
@@ -494,12 +776,22 @@ def _reconcile_pass1(
     ``_MAX_CONSECUTIVE_FILE_FAILURES`` consecutive failures (a persistent
     problem, not a blip) does the pass abort so the outer handler marks the
     link ERROR and notifies. Cancellation is never swallowed.
+
+    Returns ``(added, updated, removed, blocked, pending, failed)``.
     """
     add_count = 0
     update_count = 0
     remove_count = 0
     fail_streak = 0
     blocked = []
+    failed = []
+    ds_df_rows = db.list_datafiles_for_target_subscription(target_id, sub_id)
+
+    # Pass I.0 — confirm uploads the remote accepted on an earlier pass.
+    pending_count = _resolve_pending(
+        ds_df_rows, target_id, sub_id, db, svc, log, failed, blocked,
+    )
+    # Re-read: confirmation may have advanced or deleted rows.
     ds_df_rows = db.list_datafiles_for_target_subscription(target_id, sub_id)
     ds_df_by_datafile = {r.datafile_id: r for r in ds_df_rows}
 
@@ -525,8 +817,8 @@ def _reconcile_pass1(
     for fpath in fs_files:
         df = db.get_datafile_by_path(fpath)
         ds_df = ds_df_by_datafile.get(df.id) if df else None
-        if _blocked_unchanged(ds_df, df, fpath):
-            continue  # already blocked and unchanged — do not re-upload
+        if _should_skip_row(ds_df, df, fpath):
+            continue  # pending/failed/blocked-unchanged — do not re-upload
         if df is None or ds_df is None:
             planned += 1  # add
         elif _file_matches_db(fpath, df):
@@ -555,8 +847,8 @@ def _reconcile_pass1(
 
         df = db.get_datafile_by_path(fpath)
         ds_df = ds_df_by_datafile.get(df.id) if df else None
-        if _blocked_unchanged(ds_df, df, fpath):
-            continue  # already blocked and unchanged — do not re-upload
+        if _should_skip_row(ds_df, df, fpath):
+            continue  # pending/failed/blocked-unchanged — do not re-upload
         if df is None or ds_df is None:
             try:
                 if df is not None and _file_matches_db(fpath, df):
@@ -649,7 +941,10 @@ def _reconcile_pass1(
     # leftover after the removal loop). No-op for sinks that do not batch.
     svc.flush()
 
-    return add_count, update_count, remove_count, blocked
+    if getattr(svc, "deferred_confirmation", False):
+        pending_count += add_count + update_count
+
+    return add_count, update_count, remove_count, blocked, pending_count, failed
 
 
 def _duplicate_outcome(exc: SinkDuplicateContent, fpath: str, df) -> dict:
@@ -930,6 +1225,55 @@ def _transition_ds_error(ds_link, target_id, sub_id, db, log,
         error_ds_names.append(f"{target_id}_{sub_id}")
 
     log.warning("sink_ds_error", target_id=target_id, sub_id=sub_id, error=error)
+
+
+def reset_terminal_target_datafiles(target_id: str, db: DatabaseManager,
+                                    sink_registry: SinkRegistry, log) -> dict:
+    """Delete FAILED rows (and stale PENDING rows) for an explicit target Update.
+
+    A failed upload cannot be resumed, so recovery is a fresh add. The remote
+    copy is removed best-effort first (to avoid orphans), then the row is
+    deleted so the next recon pass re-adds the file. Rows whose remote copy
+    cannot be cleaned up are left in place when the sink is unavailable, so a
+    later Update can try again.
+    """
+    ds_row = db.get_target(target_id)
+    if ds_row is None:
+        return {"failed": 0, "stale_pending": 0}
+
+    failed_rows = db.list_target_datafiles_by_state(target_id, state=TARGET_DF_FAILED)
+    now = datetime.now(timezone.utc)
+    stale_pending = [
+        r for r in db.list_target_datafiles_by_state(target_id, state=TARGET_DF_PENDING)
+        if _pending_is_stale(r, now)
+    ]
+    rows = failed_rows + stale_pending
+    if not rows:
+        return {"failed": 0, "stale_pending": 0}
+
+    svc = _get_service(ds_row, db, sink_registry, log)
+    reset = {"failed": 0, "stale_pending": 0}
+    for row, bucket in (
+        [(r, "failed") for r in failed_rows]
+        + [(r, "stale_pending") for r in stale_pending]
+    ):
+        if row.remote_datafile_id and svc is None:
+            # Cannot remove the remote copy; keep the row so a later Update
+            # can retry the cleanup instead of orphaning the upload.
+            continue
+        if row.remote_datafile_id:
+            try:
+                svc.remove_datafile(row.remote_datafile_id)
+            except Exception as exc:  # noqa: BLE001 — best effort only
+                log.warning(
+                    "sink_reset_remote_delete_failed", target_id=target_id,
+                    remote_id=row.remote_datafile_id, error=str(exc),
+                )
+        db.delete_target_datafile(target_id, row.datafile_id)
+        reset[bucket] += 1
+
+    log.info("sink_terminal_reset", target_id=target_id, **reset)
+    return reset
 
 
 def _remove_orphan_target(target_id: str, db: DatabaseManager,

@@ -669,7 +669,7 @@ The `subscription_deleted` event is pushed directly by the Manager's DELETE endp
 
 A dedicated page in the sidebar (nav label: "Recent Activity") displays the execution history:
 
-- **Data source:** `GET /api/logging` — returns up to 100,000 `EventLog` entries ordered by `executed_at DESC` (the API hard-caps at 100k entries to prevent unbounded response sizes). Each entry includes `id`, `subscription_id`, `subscription_name`, `plugin_id`, `executed_at`, `exit_code`, and `exit_string`. The `subscription_name` and `plugin_id` are joined from `Subscription` (a `plugin_id` of a subscription IS the plugin name; per §3.1 `plugin_id = sanitize_name(metadata["name"])`).
+- **Data source:** `GET /api/logging?page=N&sort=...&dir=...` — returns a paginated slice of `EventLog` entries. The response is `{items, total, page, page_size, pages}`; `page_size` is fixed by the `ACTIVITY_PAGE_SIZE` constant in `app.js` (currently 100) and hard-capped server-side at 500. Sorting (`executed_at`, `plugin_id`, `subscription_name`, or the severity-mapped `exit_code`) is performed server-side so it spans the whole history, not just the current page. The parameterless `GET /api/logging` is retained as the legacy full-array form for internal callers (the dashboard's last-error scan and the E2E tests) and hard-caps at 100,000 entries. Each entry includes `id`, `subscription_id`, `subscription_name`, `plugin_id`, `executed_at`, `exit_code`, and `exit_string`. The `subscription_name` and `plugin_id` are joined from `Subscription` (a `plugin_id` of a subscription IS the plugin name; per §3.1 `plugin_id = sanitize_name(metadata["name"])`).
 - **Table layout — column headers (clickable, sortable):** the row of column headers sits above the data rows. Clicking a sortable header toggles ascending/descending sort (or switches the sort key) and the active header is marked with a small arrow (`▲` for ascending, `▼` for descending, in `#3D5AFE`).
   - **View** — not sortable. Contains a "View" button (`#3D5AFE`). On the far left of the row.
   - **Plugin** (`plugin_id`) — sortable, string.
@@ -687,13 +687,14 @@ A dedicated page in the sidebar (nav label: "Recent Activity") displays the exec
     - 1 — red (`#FF5252`), "Error"
     - 2 — red (`#FF5252`), "Timeout"
     - 3 — amber (`#FFD740`), "Config Error"
+- **Pagination:** the table is paginated at a fixed 100 rows per page. A `< Previous` / `Next >` pair and a `Page X of Y (N events)` indicator sit below the table. The page size is a code constant (`ACTIVITY_PAGE_SIZE` in `app.js`), not a user-editable control. Changing page or sort re-queries the server; the periodic refresh keeps the current page.
 - **Event detail view (`#view-event-detail`):** clicking the `View` button in a row replaces the Recent Activity list with a full-screen detail view (the main area is cleared). The detail view shows:
   - **Plugin** — the plugin name.
   - **Subscription** — the subscription name.
   - **Timestamp** — full local time string.
   - **Status** — colored badge with label and the numeric exit code in parentheses, e.g. `Error (exit code 1)`.
   - **Error / Output** — the full `exit_string` rendered in a monospace `<pre>` block with no truncation. Multi-line / long error output is shown in full and scrollable.
-  - A `← Back` button (`#3D5AFE` outline / secondary style) at the top returns to the Recent Activity list, preserving the current sort.
+  - A `← Back` button (`#3D5AFE` outline / secondary style) at the top returns to the Recent Activity list, preserving the current sort and page.
 - **Footnote:** Entries displayed here are tied to active subscriptions. When a subscription is deleted, its event history is removed. For permanent audit history, retain `/logs/*.log` externally.
 - **Clear All History:** A `#FF5252` button at the top of the page. On click, shows confirmation: "This will permanently delete all execution history. This action cannot be undone." Confirming calls `DELETE /api/logging`.
 

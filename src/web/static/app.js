@@ -149,6 +149,7 @@
     } else if (view === 'activity') {
       showOnly('view-activity');
       document.querySelectorAll('.nav-link').forEach(el => el.classList.toggle('active', el.dataset.view === 'activity'));
+      activityPage = 1;
       loadActivity();
     } else if (view === 'data-destinations') {
       showOnly('view-data-destinations');
@@ -1080,8 +1081,15 @@
   });
 
   // ---- Activity ----
+  // Fixed page size for Recent Activity. Not user-editable; change here to
+  // adjust it. The server clamps the value it receives.
+  const ACTIVITY_PAGE_SIZE = 100;
   let activityCache = [];
   let activitySort = { key: 'executed_at', dir: 'desc' };
+  let activityPage = 1;
+  let activityPages = 1;
+  let activityTotal = 0;
+  let activityRequestSeq = 0;
   const EXIT_LABELS = { 0: 'Success', 1: 'Error', 2: 'Timeout', 3: 'Config Error' };
 
   function sortActivity(rows, key, dir) {
@@ -1110,7 +1118,7 @@
   function renderActivity() {
     const list = $('activity-list');
     list.innerHTML = '';
-    const rows = sortActivity(activityCache, activitySort.key, activitySort.dir);
+    const rows = activityCache;
     // Update sort indicators
     document.querySelectorAll('.activity-header .sortable').forEach(el => {
       el.classList.remove('sorted-asc', 'sorted-desc');
@@ -1135,16 +1143,53 @@
     list.querySelectorAll('button[data-event-id]').forEach(btn => {
       btn.addEventListener('click', () => openEventDetail(btn.dataset.eventId));
     });
+    // Pager state (fixed page size; not user-editable)
+    const info = $('activity-page-info');
+    if (info) {
+      info.textContent = activityTotal
+        ? `Page ${activityPage} of ${activityPages} (${activityTotal} events)`
+        : 'No activity';
+    }
+    const prev = $('activity-prev');
+    const next = $('activity-next');
+    if (prev) prev.disabled = activityPage <= 1;
+    if (next) next.disabled = activityPage >= activityPages;
   }
 
   async function loadActivity() {
+    const seq = ++activityRequestSeq;
     try {
-      activityCache = await api('/logging');
+      const params = new URLSearchParams({
+        page: String(activityPage),
+        page_size: String(ACTIVITY_PAGE_SIZE),
+        sort: activitySort.key,
+        dir: activitySort.dir,
+      });
+      const data = await api(`/logging?${params.toString()}`);
+      if (seq !== activityRequestSeq) return;  // a newer request superseded this one
+      if (Array.isArray(data)) {
+        // Backward-compatible fallback for a manager without pagination.
+        const sorted = sortActivity(data, activitySort.key, activitySort.dir);
+        activityTotal = sorted.length;
+        activityPages = Math.max(1, Math.ceil(activityTotal / ACTIVITY_PAGE_SIZE));
+        activityPage = Math.min(Math.max(1, activityPage), activityPages);
+        activityCache = sorted.slice(
+          (activityPage - 1) * ACTIVITY_PAGE_SIZE,
+          activityPage * ACTIVITY_PAGE_SIZE,
+        );
+      } else {
+        activityCache = Array.isArray(data.items) ? data.items : [];
+        activityTotal = Number(data.total) || 0;
+        activityPages = Math.max(1, Number(data.pages) || 1);
+        activityPage = Math.max(1, Number(data.page) || 1);
+      }
       renderActivity();
-    } catch (e) { console.error(e); }
+    } catch (e) {
+      if (seq === activityRequestSeq) console.error(e);
+    }
   }
 
-  // Sortable column header clicks
+  // Sortable column header clicks (server-side sort; reset to page 1)
   document.querySelectorAll('.activity-header .sortable').forEach(el => {
     el.addEventListener('click', () => {
       const key = el.dataset.sort;
@@ -1154,14 +1199,37 @@
         activitySort.key = key;
         activitySort.dir = (key === 'executed_at' || key === 'exit_code') ? 'desc' : 'asc';
       }
-      renderActivity();
+      activityPage = 1;
+      loadActivity();
     });
+  });
+
+  function scrollActivityToTop() {
+    const view = $('view-activity');
+    if (view) view.scrollIntoView({ block: 'start' });
+  }
+
+  $('activity-prev').addEventListener('click', () => {
+    if (activityPage <= 1) return;
+    activityPage -= 1;
+    loadActivity();
+    scrollActivityToTop();
+  });
+
+  $('activity-next').addEventListener('click', () => {
+    if (activityPage >= activityPages) return;
+    activityPage += 1;
+    loadActivity();
+    scrollActivityToTop();
   });
 
   $('clear-log-btn').addEventListener('click', async () => {
     if (!confirm('This will permanently delete all execution history. This action cannot be undone.')) return;
-    try { await api('/logging', { method: 'DELETE' }); loadActivity(); }
-    catch (e) { alert('Clear failed: ' + e.message); }
+    try {
+      await api('/logging', { method: 'DELETE' });
+      activityPage = 1;
+      loadActivity();
+    } catch (e) { alert('Clear failed: ' + e.message); }
   });
 
   // ---- Event detail (full-screen view) ----

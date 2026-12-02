@@ -108,6 +108,11 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://autokb:autokb@autokb
 REDIS_URL = os.environ.get("REDIS_URL", "redis://autokb-redis:6379/0")
 BACKEND_API_KEY = os.environ.get("AUTOKB_BACKEND_API_KEY", "")
 
+# Recent Activity pagination. The web UI sends a fixed page size; these are
+# the server-side fallback and hard cap for other API clients.
+ACTIVITY_PAGE_SIZE_DEFAULT = 100
+ACTIVITY_PAGE_SIZE_MAX = 500
+
 if not BACKEND_API_KEY:
     print(
         "[manager] WARNING: AUTOKB_BACKEND_API_KEY is not set; "
@@ -866,30 +871,54 @@ def api_subscription_activity(sub_id: str, hours: int = 24):
     return {"subscription_id": sub_id, "count": db.count_recent_events(sub_id, hours=hours)}
 
 
+def _serialise_event_log_row(entry, name: str, plugin_id: str) -> Dict[str, Any]:
+    return {
+        "id": entry.id,
+        "subscription_id": entry.subscription_id,
+        "subscription_name": name,
+        "plugin_id": plugin_id,
+        "plugin_display_name": _plugin_display_name(plugin_id),
+        "executed_at": entry.executed_at.isoformat(),
+        "exit_code": entry.exit_code,
+        "exit_string": entry.exit_string,
+    }
+
+
 @app.get("/api/logging")
-def api_logging():
+def api_logging(
+    page: Optional[int] = Query(None, ge=1),
+    page_size: int = Query(ACTIVITY_PAGE_SIZE_DEFAULT, ge=1),
+    sort: str = Query("executed_at"),
+    direction: str = Query("desc", alias="dir"),
+):
     db: DatabaseManager = STATE["db"]
-    # 100k-row safety cap. With ~670 events/hour from the test suite this
-    # covers ~6 days of history, which is "all" in practice; the cap
-    # prevents a runaway plugin from blowing up the JSON payload. The
-    # Recent Activity page renders all rows without virtualization (§7.11
-    # has client-side virtualization on the future-work backlog), so a
-    # smaller cap would be a UI problem long before it is a wire problem.
-    rows = db.list_event_log(limit=100000)
-    reg: ManagerPluginRegistry = STATE["registry"]
-    return [
-        {
-            "id": e.id,
-            "subscription_id": e.subscription_id,
-            "subscription_name": name,
-            "plugin_id": plugin_id,
-            "plugin_display_name": _plugin_display_name(plugin_id),
-            "executed_at": e.executed_at.isoformat(),
-            "exit_code": e.exit_code,
-            "exit_string": e.exit_string,
-        }
-        for e, name, plugin_id in rows
-    ]
+    if page is None:
+        # Legacy contract: callers that need the full history (the dashboard's
+        # last-error scan and the E2E tests) still receive the array form.
+        # 100k is a safety cap against a runaway plugin, not a UI limit.
+        rows = db.list_event_log(limit=100000)
+        return [_serialise_event_log_row(e, name, plugin_id) for e, name, plugin_id in rows]
+
+    page_size = max(1, min(int(page_size), ACTIVITY_PAGE_SIZE_MAX))
+    total = db.count_event_log()
+    pages = max(1, (total + page_size - 1) // page_size)
+    page = max(1, min(int(page), pages))
+    rows = db.list_event_log(
+        limit=page_size,
+        offset=(page - 1) * page_size,
+        sort=sort,
+        direction=direction,
+    )
+    return {
+        "items": [
+            _serialise_event_log_row(e, name, plugin_id)
+            for e, name, plugin_id in rows
+        ],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "pages": pages,
+    }
 
 
 @app.delete("/api/logging")

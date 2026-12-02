@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AutoKB</title>
   <link rel="icon" type="image/x-icon" href="/assets/favicon.ico" />
-  <link rel="stylesheet" href="/static/styles.css?v=78" />
+  <link rel="stylesheet" href="/static/styles.css?v=81" />
 </head>
 <body>
   <!-- Login page -->
@@ -219,6 +219,11 @@
             </div>
             <div id="activity-list" class="activity-body"></div>
           </div>
+          <div class="activity-pager">
+            <button class="btn btn-secondary" id="activity-prev" type="button" disabled>&larr; Previous</button>
+            <span class="activity-page-info" id="activity-page-info">Page 1 of 1</span>
+            <button class="btn btn-secondary" id="activity-next" type="button" disabled>Next &rarr;</button>
+          </div>
         </section>
         <section id="view-event-detail" class="view" style="display: none;">
           <div class="sub-header">
@@ -379,6 +384,6 @@
   </div>
 
   <script src="/static/marked.min.js"></script>
-  <script src="/static/app.js?v=80"></script>
+  <script src="/static/app.js?v=81"></script>
 </body>
 </html>

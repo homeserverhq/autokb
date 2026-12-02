@@ -18,6 +18,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    case,
     create_engine,
     event,
     text,
@@ -567,23 +568,57 @@ class DatabaseManager:
             s.add(entry)
             s.execute(text(f"SELECT pg_notify('{NOTIFY_CHANNEL}', :sid)"), {"sid": sub_id})
 
-    def list_event_log(self, limit: Optional[int] = None) -> List[Tuple[EventLog, str, str]]:
-        """Return (EventLog, subscription_name, plugin_id) tuples, newest first.
+    def list_event_log(self, limit: Optional[int] = None, offset: int = 0,
+                       sort: str = "executed_at", direction: str = "desc") -> List[Tuple[EventLog, str, str]]:
+        """Return (EventLog, subscription_name, plugin_id) tuples, newest first
+        by default.
 
-        If ``limit`` is ``None``, every row is returned. The API endpoint
-        applies a 100k-row safety cap (see ``api_logging``); pass an
-        explicit value from internal callers that need a different cap.
+        If ``limit`` is ``None``, every row is returned. The legacy API path
+        applies a 100k-row safety cap (see ``api_logging``); the paginated
+        path passes an explicit limit/offset from the Recent Activity pager.
+
+        ``sort`` is one of ``executed_at``, ``plugin_id``, ``subscription_name``
+        or ``exit_code`` (0 Success, 3 Config Error, 1 Error, 2 Timeout).
+        ``direction`` is ``asc`` or ``desc``.
         """
+        order = "asc" if str(direction).lower() == "asc" else "desc"
+        if sort == "plugin_id":
+            column = Subscription.plugin_id
+        elif sort == "subscription_name":
+            column = Subscription.name
+        elif sort == "exit_code":
+            # Severity order matches the UI: success < config error < error < timeout.
+            column = case(
+                (EventLog.exit_code == 0, 0),
+                (EventLog.exit_code == 3, 1),
+                (EventLog.exit_code == 1, 2),
+                (EventLog.exit_code == 2, 3),
+                else_=99,
+            )
+        else:
+            column = EventLog.executed_at
+
         with self.get_session() as s:
             q = (
                 s.query(EventLog, Subscription.name, Subscription.plugin_id)
                 .join(Subscription, Subscription.id == EventLog.subscription_id)
-                .order_by(EventLog.executed_at.desc())
             )
+            # Stable tiebreaker so pagination never duplicates/skips rows with
+            # identical sort values (common for timestamps in bulk test runs).
+            if order == "asc":
+                q = q.order_by(column.asc(), EventLog.executed_at.asc(), EventLog.id.asc())
+            else:
+                q = q.order_by(column.desc(), EventLog.executed_at.desc(), EventLog.id.desc())
             if limit is not None:
                 q = q.limit(limit)
+            if offset:
+                q = q.offset(offset)
             rows = q.all()
             return [(r[0], r[1], r[2]) for r in rows]
+
+    def count_event_log(self) -> int:
+        with self.get_session() as s:
+            return int(s.query(EventLog).count())
 
     def count_recent_events(self, sub_id: str, hours: int = 24) -> int:
         with self.get_session() as s:
